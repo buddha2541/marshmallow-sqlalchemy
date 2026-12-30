@@ -1,0 +1,143 @@
+diff --git a/src/marshmallow_sqlalchemy/fields.py b/src/marshmallow_sqlalchemy/fields.py
+index 35c6f54..f5f64b0 100644
+--- a/src/marshmallow_sqlalchemy/fields.py
++++ b/src/marshmallow_sqlalchemy/fields.py
+@@ -29,17 +29,23 @@ class Related(fields.Field):
+ 
+     :param columns: Optional column names on related model. If not provided,
+         the primary key(s) of the related model will be used.
++    :param create: If `True` (default), create a new model instance when no
++        matching record exists in the database. If `False`, raise a
++        `ValidationError` instead.
+     """
+ 
+     default_error_messages = {
+         "invalid": "Could not deserialize related value {value!r}; "
+-        "expected a dictionary with keys {keys!r}"
++        "expected a dictionary with keys {keys!r}",
++        "not_found": "Related record does not exist.",
+     }
+ 
+     def __init__(
+         self,
+         columns: list[str] | str | None = None,
+         column: str | None = None,
++        *,
++        create: bool = True,
+         **kwargs,
+     ):
+         if column is not None:
+@@ -53,6 +59,7 @@ class Related(fields.Field):
+                 columns = column
+         super().__init__(**kwargs)
+         self.columns: list[str] = ensure_list(columns or [])
++        self.create = create
+ 
+     @property
+     def model(self) -> type[DeclarativeMeta] | None:
+@@ -107,6 +114,8 @@ class Related(fields.Field):
+         try:
+             result = self._get_existing_instance(self.related_model, value)
+         except NoResultFound:
++            if not self.create:
++                raise self.make_error("not_found") from None
+             # The related-object DNE in the DB, but we still want to deserialize it
+             # ...perhaps we want to add it to the DB later
+             return self.related_model(**value)
+diff --git a/tests/test_sqlalchemy_schema.py b/tests/test_sqlalchemy_schema.py
+index 386e89c..b20b646 100644
+--- a/tests/test_sqlalchemy_schema.py
++++ b/tests/test_sqlalchemy_schema.py
+@@ -486,6 +486,92 @@ def test_related_when_model_attribute_name_distinct_from_column_name(
+     assert TeacherSchema().load(dump_data) is teacher
+ 
+ 
++def test_related_create_false_raises_for_missing_record(models, session):
++    class TeacherSchema(SQLAlchemyAutoSchema):
++        class Meta:
++            model = models.Teacher
++            load_instance = True
++            sqla_session = session
++
++        current_school = Related(["name"], create=False)
++
++    with pytest.raises(ValidationError) as exc_info:
++        TeacherSchema().load({"full_name": "Ada", "current_school": {"name": "NoSuch"}})
++    assert exc_info.value.messages == {
++        "current_school": ["Related record does not exist."]
++    }
++
++
++def test_related_create_false_returns_existing_record(models, session, teacher):
++    class TeacherSchema(SQLAlchemyAutoSchema):
++        class Meta:
++            model = models.Teacher
++            load_instance = True
++            sqla_session = session
++
++        current_school = Related(["id", "name"], create=False)
++
++    loaded = TeacherSchema().load(
++        {
++            "full_name": "Ada",
++            "current_school": {
++                "id": teacher.current_school.id,
++                "name": teacher.current_school.name,
++            },
++        }
++    )
++    assert loaded.current_school is teacher.current_school
++
++
++def test_related_create_false_primary_key_lookup_and_custom_error(models, session):
++    class TeacherSchema(SQLAlchemyAutoSchema):
++        class Meta:
++            model = models.Teacher
++            load_instance = True
++            sqla_session = session
++
++        current_school = Related(
++            create=False, error_messages={"not_found": "School missing."}
++        )
++
++    with pytest.raises(ValidationError) as exc_info:
++        TeacherSchema().load({"full_name": "Ada", "current_school": 999999})
++    assert exc_info.value.messages == {"current_school": ["School missing."]}
++
++
++def test_related_create_default_creates_missing_record(models, session):
++    class TeacherSchema(SQLAlchemyAutoSchema):
++        class Meta:
++            model = models.Teacher
++            load_instance = True
++            sqla_session = session
++
++        current_school = Related(["name"])
++
++    loaded = TeacherSchema().load(
++        {"full_name": "Ada", "current_school": {"name": "New School"}}
++    )
++    assert isinstance(loaded.current_school, models.School)
++    assert loaded.current_school.name == "New School"
++
++
++def test_related_create_false_transient_still_instantiates(models, session):
++    class TeacherSchema(SQLAlchemyAutoSchema):
++        class Meta:
++            model = models.Teacher
++            load_instance = True
++            sqla_session = session
++
++        current_school = Related(["name"], create=False)
++
++    loaded = TeacherSchema().load(
++        {"full_name": "Ada", "current_school": {"name": "Transient School"}},
++        transient=True,
++    )
++    assert isinstance(loaded.current_school, models.School)
++    assert loaded.current_school.name == "Transient School"
++
++
+ # https://github.com/marshmallow-code/marshmallow-sqlalchemy/issues/338
+ def test_auto_field_works_with_assoc_proxy(models):
+     class StudentSchema(SQLAlchemySchema):
